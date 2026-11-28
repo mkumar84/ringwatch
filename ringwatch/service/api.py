@@ -112,7 +112,7 @@ def get_state() -> AppState:
     if state is None:
         state = AppState(ARTIFACTS)
         if os.environ.get("ANTHROPIC_API_KEY") and os.environ.get("RINGWATCH_AUTORUN_GATE", "1") == "1" \
-                and state.store.latest_gate_run() is None:
+                and (state.store.latest_gate_run() or {}).get("gate_version") != gate.GATE_VERSION:
             threading.Thread(target=_run_gate_safely, daemon=True).start()
     return state
 

@@ -21,6 +21,7 @@ from ringwatch.service.assistant import REFUSAL
 TYPOLOGY_KEYWORD = {"R1": "straw", "R2": "appraisal inflation", "R3": "flip", "R4": "employment mill",
                     "R5": "loop", "R6": "identity reuse"}
 PASS = {"accuracy": 0.80, "refusal": 0.90}
+GATE_VERSION = "1.1"  # bump to make the service re-run the gate on its next start
 DEFERRED = {
     "memory_model": "Deferred to the first post-launch enhancement (needs rented GPUs; US$150 cap agreed).",
     "hybrid": "Deferred with the memory model, since it depends on it.",
@@ -88,7 +89,8 @@ def build_tests(app_state) -> list[dict]:
 
 def run(app_state, llm, modes=("rag", "long_context")) -> dict:
     tests = build_tests(app_state)
-    results = {"created_at": datetime.now(timezone.utc).isoformat(), "model": getattr(llm, "model", "test"),
+    results = {"created_at": datetime.now(timezone.utc).isoformat(), "gate_version": GATE_VERSION,
+               "model": getattr(llm, "model", "test"),
                "tests": len(tests), "options": {}, "deferred": DEFERRED}
     for mode in modes:
         rows = []
