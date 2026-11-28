@@ -228,6 +228,16 @@ class Store:
         with self.engine.begin() as c:
             return c.execute(insert(gate_runs).returning(gate_runs.c.id), {"created_at": now(), "results": results}).scalar_one()
 
+    def gate_history(self) -> list[dict]:
+        with self.engine.begin() as c:
+            out = []
+            for r in c.execute(select(gate_runs).order_by(gate_runs.c.id)):
+                res = r.results or {}
+                out.append({"id": r.id, "created_at": r.created_at.isoformat(), "gate_version": res.get("gate_version"),
+                            "options": {m: {k: o.get(k) for k in ("decision", "accuracy", "refusal_rate", "accuracy_by_type")}
+                                        for m, o in (res.get("options") or {}).items()}})
+            return out
+
     def latest_gate_run(self) -> dict | None:
         with self.engine.begin() as c:
             r = c.execute(select(gate_runs).order_by(gate_runs.c.id.desc()).limit(1)).first()

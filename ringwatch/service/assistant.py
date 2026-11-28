@@ -30,6 +30,8 @@ Answer ONLY from the SOURCES provided. Each source starts with its id in square 
 Rules:
 - Every sentence that states a fact must end with one or more citations in square brackets, using the exact
   source ids, for example [APP-00123] or [POL-001 §2].
+- You may reason across sources, for example compare the case evidence with a typology note or a policy,
+  as long as every claim cites the sources it rests on.
 - Do not use outside knowledge. Do not guess. Do not mention applications that are not in the sources.
 - If the sources do not contain the answer, reply with exactly: {REFUSAL}
 - Be brief: at most five sentences or five bullet points. Plain language, no preamble."""
@@ -92,15 +94,28 @@ class LLM:
         self.model = model or os.environ.get("RINGWATCH_MODEL", "claude-haiku-5-5")
 
     def __call__(self, system: str, prompt: str) -> tuple[str, int, int]:
-        r = self.client.messages.create(model=self.model, max_tokens=600,
+        r = self.client.messages.create(model=self.model, max_tokens=2000,
                                         system=system, messages=[{"role": "user", "content": prompt}])
         text = "".join(b.text for b in r.content if getattr(b, "type", "") == "text").strip()
         return text, r.usage.input_tokens, r.usage.output_tokens
 
 
+def rag_context(question: str, case_records: list[Record], kb: list[Record]) -> list[Record]:
+    """Two pools so policy text doesn't compete with case records for the same slots, plus the case's
+    shared-link summary records, which every question about the case needs."""
+    links = [r for r in case_records if r.kind == "link"]
+    rest = [r for r in case_records if r.kind != "link"]
+    picked = links + retrieve(question, rest, k=6) + retrieve(question, kb, k=5)
+    seen, out = set(), []
+    for r in picked:
+        if r.id not in seen:
+            seen.add(r.id)
+            out.append(r)
+    return out
+
+
 def ask(question: str, case_records: list[Record], kb: list[Record], mode: str, llm) -> Answer:
-    pool = case_records + kb
-    given = retrieve(question, pool, k=8) if mode == "rag" else pool
+    given = rag_context(question, case_records, kb) if mode == "rag" else case_records + kb
     prompt = f"SOURCES\n\n{format_sources(given)}\n\nQUESTION\n{question}"
     t0 = time.perf_counter()
     text, tin, tout = llm(SYSTEM, prompt)

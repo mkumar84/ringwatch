@@ -407,6 +407,12 @@ def memory_gate():
     return slim
 
 
+@app.get("/memory-gate/history")
+def memory_gate_history():
+    """Every gate run, so design changes and their effect stay on record."""
+    return get_state().store.gate_history()
+
+
 @app.get("/memory-gate/details")
 def memory_gate_details():
     return get_state().store.latest_gate_run() or {"status": "not run yet"}

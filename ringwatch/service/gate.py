@@ -21,7 +21,7 @@ from ringwatch.service.assistant import REFUSAL
 TYPOLOGY_KEYWORD = {"R1": "straw", "R2": "appraisal inflation", "R3": "flip", "R4": "employment mill",
                     "R5": "loop", "R6": "identity reuse"}
 PASS = {"accuracy": 0.80, "refusal": 0.90}
-GATE_VERSION = "1.1"  # bump to make the service re-run the gate on its next start
+GATE_VERSION = "1.2"  # bump to make the service re-run the gate on its next start
 DEFERRED = {
     "memory_model": "Deferred to the first post-launch enhancement (needs rented GPUs; US$150 cap agreed).",
     "hybrid": "Deferred with the memory model, since it depends on it.",
