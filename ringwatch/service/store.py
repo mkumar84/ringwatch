@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from datetime import datetime, timezone
 
 from sqlalchemy import (JSON, Column, DateTime, Integer, MetaData, String, Table, Text, create_engine,
@@ -63,7 +64,15 @@ class Store:
             url = url.replace("postgresql://", "postgresql+psycopg://", 1)
         self.url = url
         self.engine = create_engine(url, pool_pre_ping=True, future=True)
-        meta.create_all(self.engine)
+        # The database may still be starting when the API boots: retry for up to ~60 seconds
+        for attempt in range(12):
+            try:
+                meta.create_all(self.engine)
+                break
+            except Exception:  # noqa: BLE001
+                if attempt == 11:
+                    raise
+                time.sleep(5)
         self.graph_backend = "sql"
         self.age_apps: set = set()
 
