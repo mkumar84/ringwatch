@@ -1,0 +1,27 @@
+{
+  "_readme": "Template only. Copy it OUTSIDE the repo, delete these example groups and write your own. Months are clamped to the test window (19-24). share: broker, appraiser, lawyer, employer, dp_account, phone, device, address.",
+  "groups": [
+    {
+      "name": "EXAMPLE-RING",
+      "kind": "ring",
+      "size": 10,
+      "months": [19, 24],
+      "share": ["broker", "dp_account"],
+      "shared_accounts": 2,
+      "gifted": true,
+      "deposit_days": [3, 14],
+      "income_multiplier": [1.2, 1.4],
+      "appraisal_multiplier": null,
+      "altered_documents": 0.3,
+      "occupation": null
+    },
+    {
+      "name": "EXAMPLE-LOOKALIKE",
+      "kind": "lookalike",
+      "size": 15,
+      "share": ["employer"],
+      "employer_size": 900,
+      "income_multiplier": [0.95, 1.05]
+    }
+  ]
+}

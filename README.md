@@ -85,6 +85,20 @@ Environment: `DATABASE_URL` (Postgres; SQLite by default), `ANTHROPIC_API_KEY` (
 `RINGWATCH_MODEL` (default `claude-haiku-5-5`), `ADMIN_TOKEN` (admin actions).
 On Postgres, Ringwatch tries the Apache AGE extension for graph queries and falls back to recursive SQL.
 
+## Hidden-ring test
+
+The product owner plants rings the builder never sees, after the models are frozen:
+
+```bash
+mkdir -p ~/ringwatch-hidden
+cp docs/hidden_rings.example.json ~/ringwatch-hidden/hidden_rings.json   # then replace the example groups
+python -m ringwatch.hidden --spec ~/ringwatch-hidden/hidden_rings.json --artifacts artifacts \
+    --out ~/ringwatch-hidden/hidden_report.json
+```
+
+The tool rebuilds the same book, adds the hidden groups in months 19-24 and scores them with the frozen models
+(no retraining). Only the report is shared. Spec files are ignored by git.
+
 ## API
 
 | Method | Path | Purpose |

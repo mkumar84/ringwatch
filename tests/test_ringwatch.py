@@ -192,3 +192,16 @@ def test_memory_gate_runs_end_to_end(client):
 
 def test_admin_endpoints_need_token(client):
     assert client.post("/memory-gate/run").status_code == 403
+
+
+def test_hidden_ring_scoring_uses_frozen_models(tmp_path):
+    import json as _json
+    from ringwatch import hidden
+    spec = {"groups": [{"name": "T1", "kind": "ring", "size": 8, "share": ["broker", "dp_account"], "gifted": True,
+                        "deposit_days": [3, 10], "income_multiplier": [1.3, 1.4]},
+                       {"name": "T2", "kind": "lookalike", "size": 6, "share": ["employer"], "employer_size": 800}]}
+    p = tmp_path / "spec.json"
+    p.write_text(_json.dumps(spec))
+    rep = hidden.run(p, ART)
+    assert rep["retrained"] is False
+    assert set(rep["groups"]) == {"T1", "T2"} and rep["groups"]["T1"]["size"] == 8
