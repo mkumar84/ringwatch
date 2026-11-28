@@ -2,7 +2,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 *.db
-artifacts/
-data/
-reports/
+/artifacts/
+/data/
+/reports/
 .env

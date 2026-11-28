@@ -1,6 +1,6 @@
-artifacts/
-data/
-reports/
+/artifacts/
+/data/
+/reports/
 *.db
 .git/
 tests/
