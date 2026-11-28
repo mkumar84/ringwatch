@@ -92,7 +92,7 @@ class LLM:
         self.model = model or os.environ.get("RINGWATCH_MODEL", "claude-haiku-5-5")
 
     def __call__(self, system: str, prompt: str) -> tuple[str, int, int]:
-        r = self.client.messages.create(model=self.model, max_tokens=600, temperature=0,
+        r = self.client.messages.create(model=self.model, max_tokens=600,
                                         system=system, messages=[{"role": "user", "content": prompt}])
         text = "".join(b.text for b in r.content if getattr(b, "type", "") == "text").strip()
         return text, r.usage.input_tokens, r.usage.output_tokens
