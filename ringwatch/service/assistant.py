@@ -80,19 +80,46 @@ def format_sources(records: list[Record]) -> str:
     return "\n\n".join(f"[{r.id}] {r.title}\n{r.text}" for r in records)
 
 
+def _claim_units(text: str) -> list[list[str]]:
+    """Paragraphs (or bullet lines) split into sentences. A citation written after the full stop
+    ("five years. [POL-004 §4]") stays with its sentence."""
+    paras = []
+    for para in re.split(r"\n+", text):
+        parts = [p for p in re.split(r"(?<=[.!?])\s+(?!\[)", para.strip()) if p.strip()]
+        merged: list[str] = []
+        for p in parts:
+            if merged and CITE_RE.sub("", p).strip(" .*-") == "":
+                merged[-1] += " " + p
+            else:
+                merged.append(p)
+        if merged:
+            paras.append(merged)
+    return paras
+
+
 def check_citations(text: str, allowed: set[str]) -> tuple[bool, list[str], str | None]:
-    if text.strip() == REFUSAL:
+    """Rule 1. Every claim must rest on a source the model was given.
+    Unit: a sentence is covered by its own citation, or by a citation on the next sentence of the
+    same paragraph (one sentence of carry-over, for two-sentence points cited once at the end).
+    Headings and label lines carry no claim."""
+    if text.strip().startswith(REFUSAL.rstrip(".")):
         return True, [], None
-    cited = _cited_ids(text)
+    cited = [c for c in _cited_ids(text) if not c.startswith(REFUSAL.rstrip("."))]
     bad = [c for c in cited if c not in allowed]
     if bad:
         return False, cited, f"Cited ids that were not in the sources: {', '.join(sorted(set(bad)))}"
-    # Headings, labels and list lead-ins ("**Signals:**") carry no claim of their own
-    sentences = [s for s in re.split(r"(?<=[.!?])\s+|\n+", text)
-                 if len(_tok(s)) >= 4 and not s.strip().startswith("#") and not s.strip().rstrip("*").endswith(":")]
-    uncited = [s for s in sentences if not CITE_RE.search(s) and REFUSAL not in s]
+    uncited = 0
+    for sents in _claim_units(text):
+        claims = [x for x in sents if len(_tok(CITE_RE.sub("", x))) >= 4 and not x.strip().startswith("#")
+                  and not x.strip().rstrip("*").endswith(":")]
+        for i, sent in enumerate(sents):
+            if sent not in claims or CITE_RE.search(sent):
+                continue
+            nxt = sents[i + 1] if i + 1 < len(sents) else ""
+            if not CITE_RE.search(nxt):
+                uncited += 1
     if uncited:
-        return False, cited, f"{len(uncited)} sentence(s) without a citation"
+        return False, cited, f"{uncited} sentence(s) without a citation"
     return True, cited, None
 
 
