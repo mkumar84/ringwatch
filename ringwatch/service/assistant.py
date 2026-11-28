@@ -24,7 +24,15 @@ from rank_bm25 import BM25Okapi
 from ringwatch.service.evidence import Record
 
 REFUSAL = "Not in the evidence available for this case."
-CITE_RE = re.compile(r"\[([A-Za-z0-9§ \-]+?)\]")
+CITE_RE = re.compile(r"\[([A-Za-z0-9§ \-|,;]+?)\]")
+
+
+def _cited_ids(text: str) -> list[str]:
+    """Citations may be grouped: [APP-00001, POL-001 §2] or [APP-00001; APP-00002]."""
+    out = []
+    for group in CITE_RE.findall(text):
+        out += [c.strip() for c in re.split(r"[,;]", group) if c.strip()]
+    return out
 SYSTEM = f"""You are Ringwatch, an assistant for mortgage fraud investigators at a fictional lender.
 Answer ONLY from the SOURCES provided. Each source starts with its id in square brackets.
 Rules:
@@ -45,6 +53,7 @@ def _tok(s: str) -> list[str]:
 class Answer:
     text: str
     mode: str
+    raw_text: str = ""
     citations: list[str] = field(default_factory=list)
     sources_given: list[str] = field(default_factory=list)
     valid: bool = True
@@ -74,11 +83,13 @@ def format_sources(records: list[Record]) -> str:
 def check_citations(text: str, allowed: set[str]) -> tuple[bool, list[str], str | None]:
     if text.strip() == REFUSAL:
         return True, [], None
-    cited = [c.strip() for c in CITE_RE.findall(text)]
+    cited = _cited_ids(text)
     bad = [c for c in cited if c not in allowed]
     if bad:
         return False, cited, f"Cited ids that were not in the sources: {', '.join(sorted(set(bad)))}"
-    sentences = [s for s in re.split(r"(?<=[.!?])\s+|\n+", text) if len(_tok(s)) >= 4]
+    # Headings, labels and list lead-ins ("**Signals:**") carry no claim of their own
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+|\n+", text)
+                 if len(_tok(s)) >= 4 and not s.strip().startswith("#") and not s.strip().rstrip("*").endswith(":")]
     uncited = [s for s in sentences if not CITE_RE.search(s) and REFUSAL not in s]
     if uncited:
         return False, cited, f"{len(uncited)} sentence(s) without a citation"
@@ -105,7 +116,9 @@ def rag_context(question: str, case_records: list[Record], kb: list[Record]) -> 
     shared-link summary records, which every question about the case needs."""
     links = [r for r in case_records if r.kind == "link"]
     rest = [r for r in case_records if r.kind != "link"]
-    picked = links + retrieve(question, rest, k=6) + retrieve(question, kb, k=5)
+    typologies = [r for r in kb if r.id.startswith("TYP-")]  # small library: always compared in full
+    policies = [r for r in kb if not r.id.startswith("TYP-")]
+    picked = links + retrieve(question, rest, k=6) + retrieve(question, policies, k=4) + typologies
     seen, out = set(), []
     for r in picked:
         if r.id not in seen:
@@ -122,7 +135,7 @@ def ask(question: str, case_records: list[Record], kb: list[Record], mode: str, 
     latency = time.perf_counter() - t0
     allowed = {r.id for r in given}
     ok, cited, why = check_citations(text, allowed)
-    ans = Answer(text=text if ok else REFUSAL, mode=mode, citations=cited, sources_given=sorted(allowed),
+    ans = Answer(text=text if ok else REFUSAL, raw_text=text, mode=mode, citations=cited, sources_given=sorted(allowed),
                  valid=ok, withheld_reason=why, refused=(text.strip() == REFUSAL) or not ok,
                  latency_s=round(latency, 3), input_tokens=tin, output_tokens=tout)
     return ans

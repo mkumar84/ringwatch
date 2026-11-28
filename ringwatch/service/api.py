@@ -127,7 +127,8 @@ def _run_gate_safely():
                         o["accuracy"], o["refusal_rate"], o["accuracy_by_type"])
             for r in o["rows"]:
                 if not r["correct"]:
-                    log.warning("Memory Gate miss [%s] %s: %s", mode, r["id"], r["answer"][:300].replace("\n", " "))
+                    log.warning("Memory Gate miss [%s] %s | withheld=%s | raw=%s", mode, r["id"], r.get("withheld_reason"),
+                                (r.get("raw_answer") or r["answer"])[:300].replace("\n", " "))
     except Exception as exc:  # noqa: BLE001
         log.exception("Memory Gate run failed: %s", exc)
 

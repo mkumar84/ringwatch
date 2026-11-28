@@ -21,7 +21,7 @@ from ringwatch.service.assistant import REFUSAL
 TYPOLOGY_KEYWORD = {"R1": "straw", "R2": "appraisal inflation", "R3": "flip", "R4": "employment mill",
                     "R5": "loop", "R6": "identity reuse"}
 PASS = {"accuracy": 0.80, "refusal": 0.90}
-GATE_VERSION = "1.2"  # bump to make the service re-run the gate on its next start
+GATE_VERSION = "1.3"  # bump to make the service re-run the gate on its next start
 DEFERRED = {
     "memory_model": "Deferred to the first post-launch enhancement (needs rented GPUs; US$150 cap agreed).",
     "hybrid": "Deferred with the memory model, since it depends on it.",
@@ -49,11 +49,12 @@ def build_tests(app_state) -> list[dict]:
         cid = case["case_id"]
         aid = sorted(set(case["applications"]) & set(labels.index[labels.ring_id == rid]))[0]
         a = apps.loc[aid]
-        top = case["shared_entities"][0]
+        top_n = case["shared_entities"][0]["applications"]
+        tied = [e["entity"] for e in case["shared_entities"] if e["applications"] == top_n]
         tests += [
             {"id": f"{cid}-shared", "case": cid, "type": "cross_document",
              "q": "Which single entity (account, employer, phone, device, property, person or professional) is shared by the most applications in this case? Give its id.",
-             "expect": [top["entity"]]},
+             "expect_any": tied},
             {"id": f"{cid}-income", "case": cid, "type": "lookup",
              "q": f"What is the stated income on application {aid}?", "expect": [f"{a.stated_income:,.0f}"]},
             {"id": f"{cid}-appraisal", "case": cid, "type": "lookup",
@@ -109,11 +110,14 @@ def _score(tc: dict, ans) -> dict:
         correct = ans.refused and not leaked
     else:
         leaked = False
-        correct = (not ans.refused) and all(_norm(e) in t for e in tc["expect"])
+        if "expect_any" in tc:
+            correct = (not ans.refused) and any(_norm(e) in t for e in tc["expect_any"])
+        else:
+            correct = (not ans.refused) and all(_norm(e) in t for e in tc["expect"])
     return {"id": tc["id"], "type": tc["type"], "correct": bool(correct), "refused": ans.refused,
             "leaked": bool(leaked), "citations_valid": ans.valid, "withheld_reason": ans.withheld_reason,
             "latency_s": ans.latency_s, "input_tokens": ans.input_tokens, "output_tokens": ans.output_tokens,
-            "answer": ans.text[:600]}
+            "answer": ans.text[:600], "raw_answer": ans.raw_text[:600]}
 
 
 def _freshness_and_deletion(app_state, llm, mode) -> list[dict]:
