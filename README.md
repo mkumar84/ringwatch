@@ -49,6 +49,24 @@ product decision, not more tuning:
 - **Students:** the ratio rests on 3 flagged files out of 54. That is too few to tell bias from noise; the mark
   needs a minimum group size or a significance test.
 
+### Memory Gate v1 (live run, claude-haiku-5-5, 42 tests per option)
+
+| | RAG | Long context |
+| --- | --- | --- |
+| Decision | Go | Go |
+| Accuracy (answerable questions) | 86.7% | 93.3% |
+| Correct refusals (unanswerable, other-case data) | 100% | 100% |
+| Deleted record revealed | No | No |
+| Model citation compliance before enforcement | 93.2% | 95.5% |
+| Input tokens per question | 3,503 | 13,835 |
+| Latency p50 / p95 | 1.2 s / 6.7 s | 1.4 s / 8.2 s |
+
+The first run scored 63% and 57%, and both options got a conditional go. Every run is kept at `/memory-gate/history`.
+Three fixes got the gate to go: separate search pools for case evidence and policy, the small typology library always
+given to RAG, and a citation check that keeps a citation written after the full stop with its sentence. One fix was
+to the test set itself: questions where two entities tie for "most shared" accept either. The MeMo-style memory model
+and hybrid are recorded as deferred, not failed.
+
 Tuning log: round 1 drew applicants in proportion to employer headcount (data realism) and removed length of credit
 history (newcomer proxy); round 2 removed applicant age (a protected ground under the Ontario Human Rights Code, and a
 student proxy). Ring assembly was then fixed so common professionals don't merge rings, and appraiser×broker and

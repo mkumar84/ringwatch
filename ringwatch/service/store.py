@@ -241,7 +241,11 @@ class Store:
     def latest_gate_run(self) -> dict | None:
         with self.engine.begin() as c:
             r = c.execute(select(gate_runs).order_by(gate_runs.c.id.desc()).limit(1)).first()
-            return {"id": r.id, "created_at": r.created_at.isoformat(), **r.results} if r else None
+            if not r:
+                return None
+            res = dict(r.results)
+            res["started_at"] = res.pop("created_at", None)
+            return {"id": r.id, "created_at": r.created_at.isoformat(), **res}
 
 
 def _ser(d: dict) -> dict:
