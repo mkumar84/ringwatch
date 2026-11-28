@@ -108,30 +108,33 @@ class Store:
                     ents = sorted({(r[1], r[2]) for r in rows})
                     for i in range(0, len(apps), 500):
                         batch = ",".join(f"{{id:'{a}'}}" for a in apps[i:i + 500])
-                        c.execute(text(f"SELECT * FROM cypher('ringwatch', $$ UNWIND [{batch}] AS m CREATE (:Application {{id: m.id}}) $$) AS (v agtype)"))
+                        c.exec_driver_sql(f"SELECT * FROM cypher('ringwatch', $$ UNWIND [{batch}] AS m CREATE (:Application {{id: m.id}}) $$) AS (v agtype)")
                     for i in range(0, len(ents), 500):
                         batch = ",".join(f"{{id:'{e[1]}', rel:'{e[0]}'}}" for e in ents[i:i + 500])
-                        c.execute(text(f"SELECT * FROM cypher('ringwatch', $$ UNWIND [{batch}] AS m CREATE (:Entity {{id: m.id, rel: m.rel}}) $$) AS (v agtype)"))
+                        c.exec_driver_sql(f"SELECT * FROM cypher('ringwatch', $$ UNWIND [{batch}] AS m CREATE (:Entity {{id: m.id, rel: m.rel}}) $$) AS (v agtype)")
                     for i in range(0, len(rows), 500):
                         batch = ",".join(f"{{a:'{r[0]}', e:'{r[2]}', rel:'{r[1]}'}}" for r in rows[i:i + 500])
-                        c.execute(text(
+                        c.exec_driver_sql(
                             "SELECT * FROM cypher('ringwatch', $$ UNWIND [" + batch + "] AS m "
                             "MATCH (a:Application {id: m.a}), (e:Entity {id: m.e, rel: m.rel}) "
-                            "CREATE (a)-[:LINK {rel: m.rel}]->(e) $$) AS (v agtype)"))
+                            "CREATE (a)-[:LINK {rel: m.rel}]->(e) $$) AS (v agtype)")
             self.graph_backend = "age"
         except Exception as exc:  # extension missing or not permitted: keep the SQL fallback
             self.graph_backend = f"sql (AGE unavailable: {type(exc).__name__})"
+            import logging
+            logging.getLogger("ringwatch").warning("AGE graph load failed, using SQL fallback: %s", str(exc)[:500])
 
     def neighbourhood(self, application_id: str, limit: int = 60) -> list[dict]:
         """Applications sharing any non-super-node entity with this one (one hop through an entity)."""
         if self.graph_backend == "age" and application_id in self.age_apps:
-            q = text("SELECT * FROM cypher('ringwatch', $$ MATCH (a:Application {id: '" + application_id.replace("'", "") +
-                     "'})-[l:LINK]->(e:Entity)<-[:LINK]-(b:Application) RETURN b.id, l.rel, e.id LIMIT " + str(int(limit)) +
-                     " $$) AS (b agtype, rel agtype, e agtype)")
+            safe = "".join(ch for ch in application_id if ch.isalnum() or ch == "-")
+            q = ("SELECT * FROM cypher('ringwatch', $$ MATCH (a:Application {id: '" + safe +
+                 "'})-[l:LINK]->(e:Entity)<-[:LINK]-(b:Application) RETURN b.id, l.rel, e.id LIMIT " + str(int(limit)) +
+                 " $$) AS (b agtype, rel agtype, e agtype)")
             with self.engine.begin() as c:
                 c.execute(text("LOAD 'age'"))
                 c.execute(text('SET search_path = ag_catalog, "$user", public'))
-                rows = c.execute(q).fetchall()
+                rows = c.exec_driver_sql(q).fetchall()
             return [{"application_id": json.loads(r[0]), "rel": json.loads(r[1]), "entity": json.loads(r[2])} for r in rows]
         q = text("""
             WITH mine AS (SELECT rel, entity FROM edges WHERE application_id = :a)

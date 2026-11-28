@@ -120,7 +120,14 @@ def get_state() -> AppState:
 def _run_gate_safely():
     try:
         s = get_state()
-        s.store.save_gate_run(gate.run(s, s.llm))
+        res = gate.run(s, s.llm)
+        s.store.save_gate_run(res)
+        for mode, o in res["options"].items():
+            log.warning("Memory Gate %s: decision=%s accuracy=%s refusal=%s by_type=%s", mode, o["decision"],
+                        o["accuracy"], o["refusal_rate"], o["accuracy_by_type"])
+            for r in o["rows"]:
+                if not r["correct"]:
+                    log.warning("Memory Gate miss [%s] %s: %s", mode, r["id"], r["answer"][:300].replace("\n", " "))
     except Exception as exc:  # noqa: BLE001
         log.exception("Memory Gate run failed: %s", exc)
 
