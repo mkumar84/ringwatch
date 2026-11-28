@@ -6,7 +6,9 @@ __pycache__/
 /data/
 /reports/
 .env
-# Hidden-ring specs stay private
+# Hidden-ring specs and notes stay private; reports in hidden-test/ may be published
 hidden_rings*.json
 hidden_report*.json
 !docs/hidden_rings.example.json
+!hidden-test/hidden_report*.json
+hidden-test/notes*.txt
