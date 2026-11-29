@@ -174,7 +174,10 @@ class Intake:
         book_deg = self.s.run.links.groupby(["rel", "entity"]).application_id.nunique()
         L = ctx["links"]
         L = L[L.application_id.isin(alerted) & ~L.rel.isin(["person", "property"])]
-        L = L[[book_deg.get((r, e), 0) <= 30 for r, e in zip(L.rel, L.entity)]]  # skip common professionals
+        if L.empty:
+            return []
+        keep = pd.Series([book_deg.get((r, e), 0) <= 30 for r, e in zip(L.rel, L.entity)], index=L.index, dtype=bool)
+        L = L[keep]  # skip common professionals shared by many book files
         G = nx.Graph()
         shared = {}
         for (rel, ent), grp in L.groupby(["rel", "entity"]):
