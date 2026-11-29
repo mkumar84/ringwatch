@@ -272,6 +272,40 @@ def test_demo_reset(client):
     from ringwatch.service import api
     s = api.get_state()
     assert client.post("/admin/reset").status_code == 403
-    assert client.post("/admin/reset", headers={"X-Admin-Token": "test-admin"}).json()["status"] == "reset"
+    assert client.post("/admin/reset?full=true", headers={"X-Admin-Token": "test-admin"}).json()["status"] == "reset"
     assert all(v["status"] == "new" for v in s.store.case_statuses().values())
     assert s.store.list_decisions() == [] and s.store.intake_count() == 0
+
+
+
+def test_weekly_ring_forms_a_live_case(client):
+    from datetime import datetime, timedelta
+    from ringwatch.service import api, intake
+    s = api.get_state()
+    client.post("/admin/reset?full=true", headers={"X-Admin-Token": "test-admin"})
+    it = intake.Intake(s, seed=4)
+    plan = it.campaign()
+    # pretend week 1 started two days ago, so all its files are due
+    for w in plan["weeks"][:1]:
+        w["arrivals"] = [(datetime.fromisoformat(a) - timedelta(days=2)).isoformat() for a in w["arrivals"]]
+    s.store.set_setting("campaign", plan)
+    assert it.emit_campaign_files() == plan["weeks"][0]["files"]
+    for _ in range(4):
+        it.advance(20)
+    created = it.form_cases()
+    assert created == ["CASE-L01"]
+    cases = client.get("/cases").json()
+    live = [c for c in cases if c["live"]]
+    assert live and live[0]["case_id"] == "CASE-L01" and live[0]["applications"] >= 3
+    d = client.get("/cases/CASE-L01").json()
+    assert d["applications_detail"] and d["network"]["edges"]
+    recs = s.records("CASE-L01")
+    assert any(r.kind == "link" for r in recs) and any(r.id.startswith("LIVE-W1") for r in recs)
+    good = s.ask("CASE-L01", "What links these files?", "rag", llm=FakeLLM(), log=False)
+    assert good.valid
+    inv = client.get("/inbox", headers={"X-Role": "investigator"}).json()
+    assert inv["items"][0]["case_id"] == "CASE-L01" and inv["counts"]["new_live_cases"] == 1
+    assert client.get("/intake-stats").json()["campaign"] is None  # background loop off in tests
+    # nightly reset keeps the live case
+    s.store.reset_demo()
+    assert [c["case_id"] for c in s.store.list_live_cases()] == ["CASE-L01"]

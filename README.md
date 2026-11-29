@@ -123,8 +123,9 @@ Demo authentication uses `X-Role` and `X-User` headers; a real deployment takes 
 
 - **Read-only by default.** Decisions, approvals and record corrections need the `X-Demo-Passcode` header (`DEMO_PASSCODE`).
 - **Assistant limits.** 15 questions per visitor per day, 300 in total (`ASK_LIMIT_PER_VISITOR`, `ASK_LIMIT_TOTAL`). Visitors are counted by a hash of their IP address; raw addresses are never stored.
-- **Nightly reset** at 3 a.m. Toronto time: decisions, corrections, live files and the audit log are cleared. Memory Gate history is kept.
-- **Live intake.** A new synthetic application arrives every `INTAKE_SECONDS` (180) and moves through the four underwriting stages. About 1 in 5 reuses a ring's links; the models never know which.
+- **Nightly reset** at 3 a.m. Toronto time clears visitors' actions: decisions, corrections, case statuses and the audit log. Live files, the cases that formed from them and Memory Gate history are kept.
+- **Live intake.** A new synthetic application arrives every `INTAKE_SECONDS` (600) and moves through the four underwriting stages. About 1 in 7 reuses an existing ring's links; the models never know which.
+- **Weekly rings (4 weeks, then stop).** Each week a new ring starts submitting files with entities never seen before: straw buyers (week 1, over 24 hours), an employment mill, appraisal inflation and identity reuse (over 72 hours each). Live files link to each other as they arrive, and when 3 or more flagged files share a specific link a new case forms (`CASE-L01`, ...). In a simulated 4 weeks, 30 of 34 ring files were flagged and all 30 joined a live case; no honest file did.
 
 ## Not in v1
 

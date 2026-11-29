@@ -106,3 +106,42 @@ def case_records(case: dict, t: dict[str, pd.DataFrame], docs: pd.DataFrame, ove
             rec = Record(rec.id, rec.title, o["content"], rec.kind)
         final.append(rec)
     return final
+
+
+def live_case_records(case: dict, rows: dict, overrides: dict) -> list[Record]:
+    """Evidence for a case that formed from live files. rows: intake rows by id."""
+    out: list[Record] = []
+    for aid in case["applications"]:
+        r = rows.get(aid)
+        if not r:
+            continue
+        p, res = r["payload"], r["result"]
+        typical = OCCUPATIONS.get(p["occupation"], 0)
+        text = (
+            f"Live application {aid} received {(r['created_at'] or '')[:10]}, now at the {r['stage'].replace('_', ' ')} stage. "
+            f"Applicant {p['applicant_id']}, credit score {p['credit_score']}. Occupation {p['occupation']} at employer "
+            f"{p['employer_id']}, {p['time_at_employer_months']} months. Stated income ${p['stated_income']:,.0f}; "
+            f"typical income for the occupation ${typical:,.0f}. Purchase price ${p['purchase_price']:,.0f}, area comparable "
+            f"${p['comparable_value']:,.0f}, loan ${p['loan_amount']:,.0f}. Down payment "
+            f"{'gifted' if p['down_payment_gifted'] else 'own funds'} from account {p['down_payment_account_id']}, deposited "
+            f"{p['down_payment_deposit_days_before_closing']} days before closing. Broker {p['broker_id']}, appraiser "
+            f"{p['appraiser_id']}, lawyer {p['lawyer_id']}. Phone {p['phone']}, device {p['device_id']}. "
+            f"Latest check: {res['recommendation']} (score {res['scores']['combined']:.2f})."
+        )
+        if res.get("reasons"):
+            text += " Reasons: " + "; ".join(res["reasons"]) + "."
+        out.append(Record(aid, f"Live application {aid}", text, "application"))
+    for i, s in enumerate(case["shared_entities"], 1):
+        rid = f"{case['case_id']}-LINK-{i}"
+        out.append(Record(rid, f"Shared link {i}",
+                          f"In case {case['case_id']}, {s['applications']} applications share the same "
+                          f"{REL_LABEL.get(s['rel'], s['rel'])} {s['entity']}.", "link"))
+    final = []
+    for rec in out:
+        o = overrides.get(rec.id)
+        if o and o["state"] == "deleted":
+            continue
+        if o and o["state"] == "corrected":
+            rec = Record(rec.id, rec.title, o["content"], rec.kind)
+        final.append(rec)
+    return final

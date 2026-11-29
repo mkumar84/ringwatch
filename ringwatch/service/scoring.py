@@ -93,7 +93,10 @@ def doc_flags(req: ScoreRequest, employers: pd.DataFrame, apps_per_employer: pd.
     return out
 
 
-def score(req: ScoreRequest, run: pipeline.Run, tables: dict, threshold: float, model_version: str) -> dict:
+def score(req: ScoreRequest, run: pipeline.Run, tables: dict, threshold: float, model_version: str,
+          extra: dict | None = None) -> dict:
+    """extra: live files already on the desk, so a new file can link to them as well as to the book.
+    {"links": DataFrame[application_id, rel, entity], "base": Series, "docs": Series, "dates": Series}"""
     t0 = time.perf_counter()
     if req.stage not in STAGES:
         raise ValueError(f"stage must be one of {STAGES}")
@@ -134,18 +137,29 @@ def score(req: ScoreRequest, run: pipeline.Run, tables: dict, threshold: float, 
             "employer": [req.employer_id], "property": [req.property_id], "dp_account": [req.down_payment_account_id],
             "phone": [req.phone], "device": [req.device_id], "address": [req.address_id] if req.address_id else []}
     mine = pd.DataFrame([(aid, r, e) for r, es in ents.items() for e in es], columns=["application_id", "rel", "entity"])
-    existing = run.links[run.links.application_id != aid]
+    existing = run.links[["application_id", "rel", "entity"]]
+    if extra is not None and len(extra["links"]):
+        existing = pd.concat([existing, extra["links"][["application_id", "rel", "entity"]]], ignore_index=True)
+    existing = existing[existing.application_id != aid]
     deg = existing.groupby(["rel", "entity"]).application_id.nunique()
     mine["degree"] = [deg.get((r, e), 0) + 1 for r, e in zip(mine.rel, mine.entity)]
     mine["super_node"] = mine.degree > graph.SUPER_NODE_DEGREE
+    existing = existing.assign(super_node=[deg.get((r, e), 0) > graph.SUPER_NODE_DEGREE
+                                           for r, e in zip(existing.rel, existing.entity)])
     nb = mine[~mine.super_node].merge(existing[~existing.super_node][["application_id", "rel", "entity"]],
                                       on=["rel", "entity"], suffixes=("", "_nb"))
     pairs = nb.rename(columns={"application_id_nb": "application_id_nb"})[["application_id", "rel", "entity", "application_id_nb"]]
     frame = pd.DataFrame({"application_date": [str(req.application_date)]}, index=[aid])
     nb_ids = list(pairs.application_id_nb.unique())
-    frame = pd.concat([frame, run.apps.loc[nb_ids, ["application_date"]]])
+    book_nb = [i for i in nb_ids if i in run.apps.index]
+    live_nb = [i for i in nb_ids if i not in run.apps.index]
+    frame = pd.concat([frame, run.apps.loc[book_nb, ["application_date"]]])
     base_all = pd.concat([run.scores.baseline, pd.Series({aid: base})])
     docs_all = pd.concat([run.apps.doc_flag_count, pd.Series({aid: len(flags)})])
+    if extra is not None and live_nb:
+        frame = pd.concat([frame, pd.DataFrame({"application_date": extra["dates"].reindex(live_nb).astype(str)})])
+        base_all = pd.concat([base_all, extra["base"].reindex(live_nb)])
+        docs_all = pd.concat([docs_all, extra["docs"].reindex(live_nb)])
     kf = pd.concat([run.known_fraud, pd.Series({aid: 0})])
     gf = graph.graph_features(frame, mine, pairs, base_all, docs_all, kf).loc[[aid]][run.feature_cols["graph"]]
     gscore = float(run.models["graph"].predict_proba(gf)[:, 1][0])

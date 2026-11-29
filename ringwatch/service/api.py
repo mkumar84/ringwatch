@@ -79,14 +79,31 @@ class AppState:
             self._llm = assistant.LLM()
         return self._llm
 
+    def live_case(self, case_id: str) -> dict | None:
+        for c in self.store.list_live_cases():
+            if c["case_id"] == case_id:
+                return {**c, "new_alerts": c["applications"], "live": True}
+        return None
+
+    def get_case(self, case_id: str) -> dict | None:
+        return self.case_index.get(case_id) or self.live_case(case_id)
+
+    def all_cases(self) -> list[dict]:
+        live = [{**c, "new_alerts": c["applications"], "live": True} for c in self.store.list_live_cases()]
+        return live[::-1] + self.rings
+
     def records(self, case_id: str) -> list[evidence.Record]:
-        return evidence.case_records(self.case_index[case_id], self.tables, self.docs, self.store.record_overrides())
+        if case_id in self.case_index:
+            return evidence.case_records(self.case_index[case_id], self.tables, self.docs, self.store.record_overrides())
+        case = self.live_case(case_id)
+        rows = {r["id"]: r for r in self.store.list_intake(None)}
+        return evidence.live_case_records(case, rows, self.store.record_overrides())
 
     def kb(self) -> list[evidence.Record]:
         return evidence.load_kb(self.store.kb_overrides())
 
     def ask(self, case_id: str, question: str, mode: str, llm=None, log: bool = True, actor="system", role="system"):
-        if case_id not in self.case_index:
+        if self.get_case(case_id) is None:
             raise HTTPException(404, "Unknown case")
         ans = assistant.ask(question, self.records(case_id), self.kb(), mode, llm or self.llm)
         if log:
@@ -123,7 +140,7 @@ def _start_background(s: "AppState") -> None:
     global _intake
     if os.environ.get("INTAKE_ENABLED", "1") == "1":
         _intake = intake.Intake(s)
-        threading.Thread(target=_intake.run_forever, args=(int(os.environ.get("INTAKE_SECONDS", "180")),),
+        threading.Thread(target=_intake.run_forever, args=(int(os.environ.get("INTAKE_SECONDS", "600")),),
                          daemon=True).start()
     if os.environ.get("DEMO_PASSCODE"):
         threading.Thread(target=_nightly_reset, daemon=True).start()
@@ -237,7 +254,8 @@ def summary():
     return {
         "lender": "Northbridge Financial Group (fictional)", "synthetic_data": True,
         "applications": int(len(a)), "months": int(a.month.max()), "ring_cases": len(s.rings),
-        "open_cases": sum(1 for v in statuses.values() if v["status"] not in ("dismissed", "closed")),
+        "live_cases": len(s.store.list_live_cases()),
+        "open_cases": sum(1 for v in statuses.values() if v["status"] not in ("dismissed", "closed", "merged")),
         "alert_threshold": s.threshold, "model_version": s.model_version,
         "precision_top100": s.evaluation["precision_top100"],
         "gate": s.evaluation["gate"], "all_pass_marks_met": s.evaluation["all_passed"],
@@ -245,7 +263,26 @@ def summary():
 
 
 # ------------------------------------------------------------------- cases
-def _case_summary(s: AppState, c: dict, statuses: dict) -> dict:
+def _live_summary(s: AppState, c: dict, statuses: dict, rows: dict | None = None) -> dict:
+    rows = rows if rows is not None else {r["id"]: r for r in s.store.list_intake(None)}
+    files = [rows[a] for a in c["applications"] if a in rows]
+    dates = sorted((f["created_at"] or "")[:10] for f in files)
+    return {
+        "case_id": c["case_id"], "risk": round(float(c["risk"]), 4), "applications": len(c["applications"]),
+        "new_alerts": sum(1 for f in files if f["result"]["alert"]),
+        "status": statuses.get(c["case_id"], {}).get("status", "new"),
+        "assignee": statuses.get(c["case_id"], {}).get("assignee"),
+        "loan_exposure": float(sum(f["payload"]["loan_amount"] for f in files)),
+        "first_application": dates[0] if dates else None, "last_application": dates[-1] if dates else None,
+        "top_link": c["shared_entities"][0] if c["shared_entities"] else None,
+        "link_types": sorted({e["rel"] for e in c["shared_entities"]}),
+        "live": True, "emerged_at": c["created_at"],
+    }
+
+
+def _case_summary(s: AppState, c: dict, statuses: dict, rows: dict | None = None) -> dict:
+    if c.get("live"):
+        return _live_summary(s, c, statuses, rows)
     apps = s.tables["applications"].set_index("application_id").loc[c["applications"]]
     return {
         "case_id": c["case_id"], "risk": round(c["risk"], 4), "applications": len(c["applications"]),
@@ -255,6 +292,7 @@ def _case_summary(s: AppState, c: dict, statuses: dict) -> dict:
         "first_application": str(apps.application_date.min()), "last_application": str(apps.application_date.max()),
         "top_link": c["shared_entities"][0] if c["shared_entities"] else None,
         "link_types": sorted({e["rel"] for e in c["shared_entities"]}),
+        "live": False, "emerged_at": None,
     }
 
 
@@ -262,7 +300,8 @@ def _case_summary(s: AppState, c: dict, statuses: dict) -> dict:
 def list_cases(status: str | None = None, limit: int = Query(100, le=500)):
     s = get_state()
     st = s.store.case_statuses()
-    out = [_case_summary(s, c, st) for c in s.rings]
+    rows = {r["id"]: r for r in s.store.list_intake(None)}
+    out = [_case_summary(s, c, st, rows) for c in s.all_cases()]
     if status:
         out = [c for c in out if c["status"] == status]
     return out[:limit]
@@ -271,9 +310,11 @@ def list_cases(status: str | None = None, limit: int = Query(100, le=500)):
 @app.get("/cases/{case_id}")
 def get_case(case_id: str):
     s = get_state()
-    c = s.case_index.get(case_id)
+    c = s.get_case(case_id)
     if not c:
         raise HTTPException(404, "Unknown case")
+    if c.get("live"):
+        return _live_case_detail(s, c)
     st = s.store.case_statuses()
     apps = s.tables["applications"].set_index("application_id")
     people = s.tables["people"].set_index("person_id")
@@ -300,6 +341,34 @@ def get_case(case_id: str):
         edges += [{"source": m, "target": ent, "rel": rel} for m in members]
     return {**_case_summary(s, c, st), "shared_entities": c["shared_entities"], "applications_detail": rows,
             "network": {"nodes": nodes, "edges": edges}, "decisions": s.store.list_decisions(case_id)}
+
+
+def _live_case_detail(s: AppState, c: dict) -> dict:
+    st = s.store.case_statuses()
+    rows = {r["id"]: r for r in s.store.list_intake(None)}
+    detail = []
+    for aid in c["applications"]:
+        r = rows.get(aid)
+        if not r:
+            continue
+        p, res = r["payload"], r["result"]
+        detail.append({
+            "application_id": aid, "application_date": (r["created_at"] or "")[:10], "funding_date": None,
+            "applicant": p["applicant_id"], "applicant_id": p["applicant_id"], "broker_id": p["broker_id"],
+            "appraiser_id": p["appraiser_id"], "lawyer_id": p["lawyer_id"], "employer_id": p["employer_id"],
+            "property_id": p["property_id"], "loan_amount": float(p["loan_amount"]), "stated_income": float(p["stated_income"]),
+            "scores": res["scores"], "new_alert": bool(res["alert"]), "stage": r["stage"], "live": True,
+            "reasons": {"model": res.get("reasons", []), "links": [], "documents": []},
+        })
+    nodes = [{"id": a, "type": "application", "risk": rows[a]["result"]["scores"]["combined"]} for a in c["applications"] if a in rows]
+    edges = []
+    for e in c["shared_entities"]:
+        nodes.append({"id": e["entity"], "type": e["rel"]})
+        col = {v: k for k, v in intake.LIVE_RELS.items()}[e["rel"]]
+        edges += [{"source": a, "target": e["entity"], "rel": e["rel"]} for a in c["applications"]
+                  if a in rows and rows[a]["payload"].get(col) == e["entity"]]
+    return {**_live_summary(s, c, st, rows), "shared_entities": c["shared_entities"], "applications_detail": detail,
+            "network": {"nodes": nodes, "edges": edges}, "decisions": s.store.list_decisions(c["case_id"])}
 
 
 @app.get("/applications/{application_id}")
@@ -352,7 +421,7 @@ class DecisionIn(BaseModel):
 @app.post("/cases/{case_id}/decisions", dependencies=[Depends(demo_write)])
 def request_decision(case_id: str, body: DecisionIn, who=Depends(caller)):
     s = get_state()
-    if case_id not in s.case_index:
+    if s.get_case(case_id) is None:
         raise HTTPException(404, "Unknown case")
     if body.action not in ACTIONS:
         raise HTTPException(422, f"action must be one of {sorted(ACTIONS)}")
@@ -586,7 +655,8 @@ def inbox(who=Depends(caller)):
     s = get_state()
     user, role = who
     st = s.store.case_statuses()
-    cases = [_case_summary(s, c, st) for c in s.rings]
+    rows_all = {r["id"]: r for r in s.store.list_intake(None)}
+    cases = [_case_summary(s, c, st, rows_all) for c in s.all_cases()]
     live = s.store.list_intake(200)
     out = {"role": role, "title": ROLE_TITLE[role], "items": [], "counts": {}}
     if role == "investigator":
@@ -597,8 +667,9 @@ def inbox(who=Depends(caller)):
                 new_links[r["case_id"]] = new_links.get(r["case_id"], 0) + 1
         for c in mine:
             c["new_live_files"] = new_links.get(c["case_id"], 0)
-        out["items"] = sorted(mine, key=lambda c: (-c["new_live_files"], -c["risk"]))
-        out["counts"] = {"open_cases": len(mine), "live_files_joining_cases": sum(new_links.values())}
+        out["items"] = sorted(mine, key=lambda c: (not c["live"], -c["new_live_files"], -c["risk"]))
+        out["counts"] = {"open_cases": len(mine), "new_live_cases": sum(1 for c in mine if c["live"]),
+                         "live_files_joining_cases": sum(new_links.values())}
     elif role == "underwriter":
         files = [r for r in live if r["result"] and (r["result"].get("alert") or r["result"].get("suggested_conditions"))]
         out["items"] = files
@@ -670,13 +741,15 @@ def intake_stats():
     todays = [r for r in rows if local_day(r["created_at"]) == today]
     return {"files_today": len(todays), "alerts_today": sum(1 for r in todays if r["result"] and r["result"].get("alert")),
             "joined_cases_today": sum(1 for r in todays if r.get("case_id")),
-            "every_seconds": int(os.environ.get("INTAKE_SECONDS", "180")),
-            "running": _intake is not None}
+            "every_seconds": int(os.environ.get("INTAKE_SECONDS", "600")),
+            "running": _intake is not None,
+            "campaign": _intake.campaign_status() if _intake else None}
 
 
 @app.post("/admin/reset", dependencies=[Depends(admin)])
-def admin_reset():
+def admin_reset(full: bool = False):
+    """full=true also clears live files, live cases and restarts the 4-week campaign."""
     s = get_state()
-    s.store.reset_demo()
-    s.store.log("admin", "admin", "demo_reset", "demo", {"reason": "manual"}, s.model_version)
-    return {"status": "reset"}
+    s.store.reset_demo(full=full)
+    s.store.log("admin", "admin", "demo_reset", "demo", {"reason": "manual", "full": full}, s.model_version)
+    return {"status": "reset", "full": full}

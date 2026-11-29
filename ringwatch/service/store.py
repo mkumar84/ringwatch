@@ -55,6 +55,12 @@ intake = Table("intake", meta,
                Column("kind", String(16)),  # honest | ring_like (synthetic ground truth, never shown to models)
                Column("stage", String(24)), Column("payload", JSON), Column("result", JSON),
                Column("case_id", String(32)), Column("history", JSON))
+settings = Table("settings", meta,
+                 Column("key", String(64), primary_key=True), Column("value", JSON))
+live_cases = Table("live_cases", meta,
+                   Column("case_id", String(32), primary_key=True),
+                   Column("created_at", DateTime(timezone=True)), Column("updated_at", DateTime(timezone=True)),
+                   Column("applications", JSON), Column("shared_entities", JSON), Column("risk", JSON))
 edges = Table("edges", meta,
               Column("application_id", String(32), index=True), Column("rel", String(24)),
               Column("entity", String(64), index=True))
@@ -262,9 +268,12 @@ class Store:
         with self.engine.begin() as c:
             c.execute(update(intake).where(intake.c.id == intake_id).values(**values))
 
-    def list_intake(self, limit: int = 100, include_kind: bool = False) -> list[dict]:
+    def list_intake(self, limit: int | None = 100, include_kind: bool = False) -> list[dict]:
+        q = select(intake).order_by(intake.c.created_at.desc())
+        if limit:
+            q = q.limit(limit)
         with self.engine.begin() as c:
-            rows = [_ser(dict(r._mapping)) for r in c.execute(select(intake).order_by(intake.c.created_at.desc()).limit(limit))]
+            rows = [_ser(dict(r._mapping)) for r in c.execute(q)]
         if not include_kind:
             for r in rows:
                 r.pop("kind", None)
@@ -280,22 +289,56 @@ class Store:
         with self.engine.begin() as c:
             return c.execute(text("SELECT count(*) FROM intake")).scalar()
 
-    def trim_intake(self, keep: int = 300) -> None:
+    def trim_intake(self, keep: int = 400) -> None:
+        """Drop the oldest ordinary files. Files in a case and weekly ring files are kept for good."""
         with self.engine.begin() as c:
-            ids = [r[0] for r in c.execute(select(intake.c.id).order_by(intake.c.created_at.desc()).offset(keep))]
+            ids = [r[0] for r in c.execute(
+                select(intake.c.id).where(intake.c.case_id.is_(None), ~intake.c.id.like("LIVE-W%"))
+                .order_by(intake.c.created_at.desc()).offset(keep))]
             if ids:
                 c.execute(intake.delete().where(intake.c.id.in_(ids)))
 
+    # ---------------------------------------------------------------- settings and live cases
+    def get_setting(self, key: str):
+        with self.engine.begin() as c:
+            r = c.execute(select(settings.c.value).where(settings.c.key == key)).first()
+            return r[0] if r else None
+
+    def set_setting(self, key: str, value) -> None:
+        with self.engine.begin() as c:
+            c.execute(settings.delete().where(settings.c.key == key))
+            c.execute(insert(settings), {"key": key, "value": value})
+
+    def upsert_live_case(self, case_id: str, applications: list, shared_entities: list, risk: float) -> bool:
+        """Returns True when the case is new."""
+        with self.engine.begin() as c:
+            have = c.execute(select(live_cases.c.case_id).where(live_cases.c.case_id == case_id)).first()
+            vals = {"applications": applications, "shared_entities": shared_entities, "risk": risk, "updated_at": now()}
+            if have:
+                c.execute(update(live_cases).where(live_cases.c.case_id == case_id).values(**vals))
+                return False
+            c.execute(insert(live_cases), {"case_id": case_id, "created_at": now(), **vals})
+            return True
+
+    def list_live_cases(self) -> list[dict]:
+        with self.engine.begin() as c:
+            return [_ser(dict(r._mapping)) for r in c.execute(select(live_cases).order_by(live_cases.c.created_at))]
+
     # ---------------------------------------------------------------- demo reset
-    def reset_demo(self) -> None:
-        """Back to a clean demo: no decisions, corrections or intake; every case new. Gate runs are kept."""
+    def reset_demo(self, full: bool = False) -> None:
+        """Nightly: clear visitors' actions (decisions, corrections, statuses, audit). Live files and the cases
+        that formed from them are kept, so the weekly story survives. full=True also clears the live desk."""
         with self.engine.begin() as c:
             c.execute(decisions.delete())
             c.execute(record_overrides.delete())
             c.execute(kb_overrides.delete())
-            c.execute(intake.delete())
             c.execute(audit.delete())
             c.execute(update(case_status).values(status="new", assignee=None, updated_at=now()))
+            if full:
+                c.execute(intake.delete())
+                c.execute(live_cases.delete())
+                c.execute(case_status.delete().where(case_status.c.case_id.like("CASE-L%")))
+                c.execute(settings.delete().where(settings.c.key == "campaign"))
 
     # ---------------------------------------------------------------- gate runs
     def save_gate_run(self, results: dict) -> int:
