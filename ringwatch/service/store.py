@@ -46,6 +46,15 @@ kb_overrides = Table("kb_overrides", meta,
 gate_runs = Table("gate_runs", meta,
                   Column("id", Integer, primary_key=True, autoincrement=True),
                   Column("created_at", DateTime(timezone=True)), Column("results", JSON))
+usage = Table("usage", meta,
+              Column("day", String(10), primary_key=True), Column("key", String(128), primary_key=True),
+              Column("count", Integer, nullable=False))
+intake = Table("intake", meta,
+               Column("id", String(32), primary_key=True),
+               Column("created_at", DateTime(timezone=True)), Column("updated_at", DateTime(timezone=True)),
+               Column("kind", String(16)),  # honest | ring_like (synthetic ground truth, never shown to models)
+               Column("stage", String(24)), Column("payload", JSON), Column("result", JSON),
+               Column("case_id", String(32)), Column("history", JSON))
 edges = Table("edges", meta,
               Column("application_id", String(32), index=True), Column("rel", String(24)),
               Column("entity", String(64), index=True))
@@ -222,6 +231,71 @@ class Store:
     def kb_overrides(self) -> dict:
         with self.engine.begin() as c:
             return {r.section_id: r.content for r in c.execute(select(kb_overrides))}
+
+    # ---------------------------------------------------------------- demo usage limits
+    def take(self, day: str, key: str, limit: int) -> tuple[bool, int]:
+        """Count one use of `key` today. Returns (allowed, remaining)."""
+        with self.engine.begin() as c:
+            r = c.execute(select(usage.c.count).where(usage.c.day == day, usage.c.key == key)).first()
+            n = r[0] if r else 0
+            if n >= limit:
+                return False, 0
+            if r:
+                c.execute(update(usage).where(usage.c.day == day, usage.c.key == key).values(count=n + 1))
+            else:
+                c.execute(insert(usage), {"day": day, "key": key, "count": 1})
+            return True, limit - n - 1
+
+    def used(self, day: str, key: str) -> int:
+        with self.engine.begin() as c:
+            r = c.execute(select(usage.c.count).where(usage.c.day == day, usage.c.key == key)).first()
+            return r[0] if r else 0
+
+    # ---------------------------------------------------------------- live intake
+    def add_intake(self, row: dict) -> None:
+        row = {**row, "created_at": now(), "updated_at": now()}
+        with self.engine.begin() as c:
+            c.execute(insert(intake), row)
+
+    def update_intake(self, intake_id: str, **values) -> None:
+        values["updated_at"] = now()
+        with self.engine.begin() as c:
+            c.execute(update(intake).where(intake.c.id == intake_id).values(**values))
+
+    def list_intake(self, limit: int = 100, include_kind: bool = False) -> list[dict]:
+        with self.engine.begin() as c:
+            rows = [_ser(dict(r._mapping)) for r in c.execute(select(intake).order_by(intake.c.created_at.desc()).limit(limit))]
+        if not include_kind:
+            for r in rows:
+                r.pop("kind", None)
+                r["payload"] = {k: v for k, v in (r.get("payload") or {}).items() if not k.startswith("_") and k != "true_income"}
+        return rows
+
+    def get_intake(self, intake_id: str) -> dict | None:
+        with self.engine.begin() as c:
+            r = c.execute(select(intake).where(intake.c.id == intake_id)).first()
+            return _ser(dict(r._mapping)) if r else None
+
+    def intake_count(self) -> int:
+        with self.engine.begin() as c:
+            return c.execute(text("SELECT count(*) FROM intake")).scalar()
+
+    def trim_intake(self, keep: int = 300) -> None:
+        with self.engine.begin() as c:
+            ids = [r[0] for r in c.execute(select(intake.c.id).order_by(intake.c.created_at.desc()).offset(keep))]
+            if ids:
+                c.execute(intake.delete().where(intake.c.id.in_(ids)))
+
+    # ---------------------------------------------------------------- demo reset
+    def reset_demo(self) -> None:
+        """Back to a clean demo: no decisions, corrections or intake; every case new. Gate runs are kept."""
+        with self.engine.begin() as c:
+            c.execute(decisions.delete())
+            c.execute(record_overrides.delete())
+            c.execute(kb_overrides.delete())
+            c.execute(intake.delete())
+            c.execute(audit.delete())
+            c.execute(update(case_status).values(status="new", assignee=None, updated_at=now()))
 
     # ---------------------------------------------------------------- gate runs
     def save_gate_run(self, results: dict) -> int:

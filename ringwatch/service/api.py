@@ -11,19 +11,23 @@ from __future__ import annotations
 import json
 import logging
 import os
+import hashlib
 import threading
+import time as _time
+from datetime import datetime as _dt
+from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import joblib
 import numpy as np
 import pandas as pd
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from ringwatch import features
-from ringwatch.service import assistant, evidence, gate, scoring
+from ringwatch.service import assistant, evidence, gate, intake, scoring
 from ringwatch.service.store import Store
 
 log = logging.getLogger("ringwatch")
@@ -107,10 +111,46 @@ app = FastAPI(title="Ringwatch API", version="1.0.0", lifespan=lifespan,
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
+TORONTO = ZoneInfo("America/Toronto")
+_intake: intake.Intake | None = None
+
+
+def _today() -> str:
+    return _dt.now(TORONTO).date().isoformat()
+
+
+def _start_background(s: "AppState") -> None:
+    global _intake
+    if os.environ.get("INTAKE_ENABLED", "1") == "1":
+        _intake = intake.Intake(s)
+        threading.Thread(target=_intake.run_forever, args=(int(os.environ.get("INTAKE_SECONDS", "180")),),
+                         daemon=True).start()
+    if os.environ.get("DEMO_PASSCODE"):
+        threading.Thread(target=_nightly_reset, daemon=True).start()
+
+
+def _nightly_reset() -> None:
+    """Public demo: reset to a clean state at 3 a.m. Toronto time."""
+    hour = int(os.environ.get("DEMO_RESET_HOUR", "3"))
+    last = None
+    while True:
+        now = _dt.now(TORONTO)
+        if now.hour == hour and last != now.date():
+            try:
+                s = get_state()
+                s.store.reset_demo()
+                s.store.log("system", "system", "demo_reset", "demo", {"reason": "nightly reset"}, s.model_version)
+                last = now.date()
+            except Exception:  # noqa: BLE001
+                log.exception("Nightly reset failed")
+        _time.sleep(300)
+
+
 def get_state() -> AppState:
     global state
     if state is None:
         state = AppState(ARTIFACTS)
+        _start_background(state)
         if os.environ.get("ANTHROPIC_API_KEY") and os.environ.get("RINGWATCH_AUTORUN_GATE", "1") == "1" \
                 and (state.store.latest_gate_run() or {}).get("gate_version") != gate.GATE_VERSION:
             threading.Thread(target=_run_gate_safely, daemon=True).start()
@@ -143,6 +183,42 @@ def admin(x_admin_token: str = Header("")):
     tok = os.environ.get("ADMIN_TOKEN")
     if not tok or x_admin_token != tok:
         raise HTTPException(403, "Admin token required")
+
+
+def _visitor(request: Request) -> str:
+    ip = request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "?")
+    return hashlib.sha256(ip.encode()).hexdigest()[:16]  # never stored raw
+
+
+def _unlocked(x_demo_passcode: str | None) -> bool:
+    code = os.environ.get("DEMO_PASSCODE")
+    return (not code) or (x_demo_passcode or "") == code
+
+
+def demo_write(x_demo_passcode: str | None = Header(None)):
+    if not _unlocked(x_demo_passcode):
+        raise HTTPException(403, "This is a read-only public demo. Enter the demo passcode to record decisions or corrections.")
+
+
+LIMITS = {"visitor": int(os.environ.get("ASK_LIMIT_PER_VISITOR", "15")),
+          "unlocked": int(os.environ.get("ASK_LIMIT_UNLOCKED", "100")),
+          "total": int(os.environ.get("ASK_LIMIT_TOTAL", "300"))}
+
+
+def assistant_quota(request: Request, x_demo_passcode: str | None = Header(None)) -> int:
+    """Daily limits on assistant calls, which spend API credits. Returns the caller's remaining calls."""
+    s = get_state()
+    day = _today()
+    unlocked = bool(os.environ.get("DEMO_PASSCODE")) and _unlocked(x_demo_passcode)
+    key = "unlocked" if unlocked else f"v:{_visitor(request)}"
+    limit = LIMITS["unlocked"] if unlocked else LIMITS["visitor"]
+    if s.store.used(day, "total") >= LIMITS["total"]:
+        raise HTTPException(429, "The assistant has reached today's limit for the public demo. It resets at midnight Toronto time.")
+    ok, remaining = s.store.take(day, key, limit)
+    if not ok:
+        raise HTTPException(429, f"You've used today's {limit} assistant questions for this demo. Try again tomorrow.")
+    s.store.take(day, "total", LIMITS["total"])
+    return remaining
 
 
 # ------------------------------------------------------------------- overview
@@ -273,7 +349,7 @@ class DecisionIn(BaseModel):
     note: str = Field("", max_length=2000)
 
 
-@app.post("/cases/{case_id}/decisions")
+@app.post("/cases/{case_id}/decisions", dependencies=[Depends(demo_write)])
 def request_decision(case_id: str, body: DecisionIn, who=Depends(caller)):
     s = get_state()
     if case_id not in s.case_index:
@@ -298,7 +374,7 @@ def request_decision(case_id: str, body: DecisionIn, who=Depends(caller)):
     return {"decision_id": did, "status": status, "needs_approval_from": approver}
 
 
-@app.post("/decisions/{decision_id}/approve")
+@app.post("/decisions/{decision_id}/approve", dependencies=[Depends(demo_write)])
 def approve(decision_id: int, approve: bool = True, note: str = "", who=Depends(caller)):
     s = get_state()
     d = s.store.get_decision(decision_id)
@@ -354,7 +430,7 @@ class AskIn(BaseModel):
 
 
 @app.post("/cases/{case_id}/ask")
-def ask(case_id: str, body: AskIn, who=Depends(caller)):
+def ask(case_id: str, body: AskIn, who=Depends(caller), remaining: int = Depends(assistant_quota)):
     if body.mode not in ("rag", "long_context"):
         raise HTTPException(422, "mode must be rag or long_context (the memory model is deferred to v2)")
     s = get_state()
@@ -362,11 +438,11 @@ def ask(case_id: str, body: AskIn, who=Depends(caller)):
     recs = {r.id: r for r in s.records(case_id) + s.kb()}
     return {"answer": ans.text, "mode": ans.mode, "refused": ans.refused, "withheld_reason": ans.withheld_reason,
             "sources": [{"id": c, "title": recs[c].title, "text": recs[c].text} for c in dict.fromkeys(ans.citations) if c in recs],
-            "latency_s": ans.latency_s}
+            "latency_s": ans.latency_s, "questions_left_today": remaining}
 
 
 @app.post("/cases/{case_id}/str-draft")
-def str_draft(case_id: str, who=Depends(caller)):
+def str_draft(case_id: str, who=Depends(caller), remaining: int = Depends(assistant_quota)):
     if who[1] not in ("investigator", "aml_officer"):
         raise HTTPException(403, "Only investigators and AML officers can draft a report")
     s = get_state()
@@ -374,7 +450,8 @@ def str_draft(case_id: str, who=Depends(caller)):
          "who is involved, what links them, which red flags apply, and the amounts. Use bullet points.")
     ans = s.ask(case_id, q, "long_context", actor=who[0], role=who[1])
     return {"draft": ans.text, "valid": ans.valid, "withheld_reason": ans.withheld_reason,
-            "note": "Draft only. The AML officer reviews and files; Ringwatch never files a report."}
+            "note": "Draft only. The AML officer reviews and files; Ringwatch never files a report.",
+            "questions_left_today": remaining}
 
 
 class CorrectionIn(BaseModel):
@@ -383,7 +460,7 @@ class CorrectionIn(BaseModel):
     reason: str
 
 
-@app.post("/records/{record_id}/correction")
+@app.post("/records/{record_id}/correction", dependencies=[Depends(demo_write)])
 def correct_record(record_id: str, body: CorrectionIn, who=Depends(caller)):
     if who[1] not in ("investigator", "fraud_manager"):
         raise HTTPException(403, "Only investigators and fraud managers can correct records")
@@ -464,3 +541,142 @@ def governance():
             "Round 2: applicant age removed (protected ground; student proxy). Tuning closed after two rounds.",
         ],
     }
+
+
+# ------------------------------------------------------------------- roles, demo status, intake
+ROLE_HOME = {"investigator": "/inbox", "underwriter": "/intake", "fraud_manager": "/inbox", "aml_officer": "/inbox",
+             "broker_channel_manager": "/inbox", "model_risk": "/governance", "viewer": "/"}
+ROLE_TITLE = {"investigator": "Your cases", "underwriter": "Files in underwriting", "fraud_manager": "Waiting for your approval",
+              "aml_officer": "Reporting decisions", "broker_channel_manager": "Professionals linked to rings",
+              "model_risk": "Model oversight", "viewer": "Overview"}
+
+
+@app.get("/me")
+def me(request: Request, who=Depends(caller), x_demo_passcode: str | None = Header(None)):
+    """What this caller can do, and why not when they can't."""
+    s = get_state()
+    user, role = who
+    locked = not _unlocked(x_demo_passcode)
+    perms = {}
+    for action, (allowed, approver) in ACTIONS.items():
+        if role not in allowed:
+            perms[action] = {"allowed": False, "reason": f"Only {', '.join(sorted(r.replace('_', ' ') for r in allowed))} can do this."}
+        elif locked:
+            perms[action] = {"allowed": False, "reason": "Read-only demo: enter the demo passcode to record decisions."}
+        else:
+            perms[action] = {"allowed": True, "needs_approval_from": approver}
+    perms["approve_decisions"] = ({"allowed": False, "reason": "Only a fraud manager can approve."} if role != "fraud_manager"
+                                  else {"allowed": not locked, "reason": None if not locked else "Read-only demo: enter the demo passcode."})
+    perms["draft_str"] = {"allowed": role in ("investigator", "aml_officer"),
+                          "reason": None if role in ("investigator", "aml_officer") else "Only investigators and AML officers can draft a report."}
+    day = _today()
+    unlocked_demo = bool(os.environ.get("DEMO_PASSCODE")) and not locked
+    limit = LIMITS["unlocked"] if unlocked_demo else LIMITS["visitor"]
+    used = s.store.used(day, "unlocked" if unlocked_demo else f"v:{_visitor(request)}")
+    return {"user": user, "role": role, "home": ROLE_HOME[role], "title": ROLE_TITLE[role],
+            "demo": {"passcode_required": bool(os.environ.get("DEMO_PASSCODE")), "unlocked": not locked,
+                     "resets": "Every night at 3 a.m. Toronto time"},
+            "assistant": {"questions_left_today": max(0, limit - used), "daily_limit": limit},
+            "permissions": perms}
+
+
+@app.get("/inbox")
+def inbox(who=Depends(caller)):
+    """The work waiting for this role."""
+    s = get_state()
+    user, role = who
+    st = s.store.case_statuses()
+    cases = [_case_summary(s, c, st) for c in s.rings]
+    live = s.store.list_intake(200)
+    out = {"role": role, "title": ROLE_TITLE[role], "items": [], "counts": {}}
+    if role == "investigator":
+        mine = [c for c in cases if c["status"] in ("new", "investigating", "on_hold")]
+        new_links = {}
+        for r in live:
+            if r.get("case_id"):
+                new_links[r["case_id"]] = new_links.get(r["case_id"], 0) + 1
+        for c in mine:
+            c["new_live_files"] = new_links.get(c["case_id"], 0)
+        out["items"] = sorted(mine, key=lambda c: (-c["new_live_files"], -c["risk"]))
+        out["counts"] = {"open_cases": len(mine), "live_files_joining_cases": sum(new_links.values())}
+    elif role == "underwriter":
+        files = [r for r in live if r["result"] and (r["result"].get("alert") or r["result"].get("suggested_conditions"))]
+        out["items"] = files
+        out["counts"] = {"files_needing_action": len(files), "files_in_progress": sum(1 for r in live if r["stage"] != "pre_closing")}
+    elif role == "fraud_manager":
+        pend = [d for d in s.store.list_decisions() if d["status"] == "requested"]
+        out["items"] = pend
+        out["counts"] = {"awaiting_approval": len(pend), "cases_on_hold": sum(1 for c in cases if c["status"] == "on_hold")}
+    elif role == "aml_officer":
+        ds = s.store.list_decisions()
+        filed = {d["case_id"] for d in ds if d["action"] == "record_str_filed"}
+        need = [c for c in cases if c["status"] in ("declined", "on_hold", "investigating") and c["case_id"] not in filed]
+        out["items"] = need
+        out["counts"] = {"cases_to_assess": len(need), "reports_recorded": len(filed)}
+    elif role == "broker_channel_manager":
+        apps = s.tables["applications"].set_index("application_id")
+        pros = s.tables["professionals"].set_index("professional_id")
+        seen: dict[str, set] = {}
+        for c in s.rings:
+            for col in ("broker_id", "appraiser_id", "lawyer_id"):
+                for pid in apps.loc[c["applications"], col].value_counts().loc[lambda v: v >= 3].index:
+                    seen.setdefault(pid, set()).add(c["case_id"])
+        items = [{"professional_id": pid, "name": pros.loc[pid, "name"], "kind": pros.loc[pid, "kind"],
+                  "firm": pros.loc[pid, "firm"], "cases": sorted(cs), "case_count": len(cs)} for pid, cs in seen.items()]
+        out["items"] = sorted(items, key=lambda x: -x["case_count"])
+        out["counts"] = {"professionals": len(items), "in_two_or_more_cases": sum(1 for i in items if i["case_count"] >= 2)}
+    elif role == "model_risk":
+        ev = s.evaluation
+        failed = {k: v for k, v in ev["gate"].items() if not v["passed"]}
+        gr = s.store.latest_gate_run()
+        out["items"] = [{"type": "pass_mark_missed", "key": k, **v} for k, v in failed.items()]
+        out["counts"] = {"pass_marks_missed": len(failed), "memory_gate": {m: o["decision"] for m, o in (gr or {}).get("options", {}).items()}}
+    else:
+        out["items"] = cases[:5]
+        out["counts"] = {"ring_cases": len(cases)}
+    return out
+
+
+@app.get("/intake")
+def intake_list(limit: int = Query(50, le=300)):
+    """Newest live files first. Each shows its current stage, scores, reasons and stage history."""
+    return get_state().store.list_intake(limit)
+
+
+@app.get("/intake/{intake_id}")
+def intake_get(intake_id: str):
+    r = get_state().store.get_intake(intake_id)
+    if not r:
+        raise HTTPException(404, "Unknown file")
+    r.pop("kind", None)
+    r["payload"] = {k: v for k, v in r["payload"].items() if not k.startswith("_") and k != "true_income"}
+    return r
+
+
+@app.get("/intake-stats")
+def intake_stats():
+    rows = get_state().store.list_intake(300)
+    today = _today()
+
+    def local_day(ts: str | None) -> str:
+        if not ts:
+            return ""
+        d = _dt.fromisoformat(ts)
+        if d.tzinfo is None:
+            from datetime import timezone as _tz
+            d = d.replace(tzinfo=_tz.utc)
+        return d.astimezone(TORONTO).date().isoformat()
+
+    todays = [r for r in rows if local_day(r["created_at"]) == today]
+    return {"files_today": len(todays), "alerts_today": sum(1 for r in todays if r["result"] and r["result"].get("alert")),
+            "joined_cases_today": sum(1 for r in todays if r.get("case_id")),
+            "every_seconds": int(os.environ.get("INTAKE_SECONDS", "180")),
+            "running": _intake is not None}
+
+
+@app.post("/admin/reset", dependencies=[Depends(admin)])
+def admin_reset():
+    s = get_state()
+    s.store.reset_demo()
+    s.store.log("admin", "admin", "demo_reset", "demo", {"reason": "manual"}, s.model_version)
+    return {"status": "reset"}

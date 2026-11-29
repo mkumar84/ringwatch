@@ -17,6 +17,8 @@ def client(tmp_path_factory):
     os.environ["RINGWATCH_ARTIFACTS"] = str(ART)
     os.environ["DATABASE_URL"] = f"sqlite:///{tmp_path_factory.mktemp('db') / 'test.db'}"
     os.environ["ADMIN_TOKEN"] = "test-admin"
+    os.environ["INTAKE_ENABLED"] = "0"
+    os.environ.pop("DEMO_PASSCODE", None)
     os.environ.pop("ANTHROPIC_API_KEY", None)
     from fastapi.testclient import TestClient
     from ringwatch.service import api
@@ -205,3 +207,71 @@ def test_hidden_ring_scoring_uses_frozen_models(tmp_path):
     rep = hidden.run(p, ART)
     assert rep["retrained"] is False
     assert set(rep["groups"]) == {"T1", "T2"} and rep["groups"]["T1"]["size"] == 8
+
+
+
+def test_demo_passcode_locks_writes(client, monkeypatch):
+    monkeypatch.setenv("DEMO_PASSCODE", "letmein")
+    cid = client.get("/cases").json()[0]["case_id"]
+    inv = {"X-Role": "investigator", "X-User": "alex"}
+    r = client.post(f"/cases/{cid}/decisions", json={"action": "accept_case"}, headers=inv)
+    assert r.status_code == 403 and "read-only" in r.json()["detail"]
+    ok = client.post(f"/cases/{cid}/decisions", json={"action": "accept_case"}, headers={**inv, "X-Demo-Passcode": "letmein"})
+    assert ok.status_code == 200
+    me = client.get("/me", headers=inv).json()
+    assert me["demo"]["passcode_required"] and not me["demo"]["unlocked"]
+    assert not me["permissions"]["accept_case"]["allowed"]
+    assert client.get("/me", headers={**inv, "X-Demo-Passcode": "letmein"}).json()["permissions"]["accept_case"]["allowed"]
+
+
+def test_permissions_explain_why_not(client):
+    me = client.get("/me", headers={"X-Role": "underwriter"}).json()
+    assert me["home"] == "/intake"
+    p = me["permissions"]["decline_application"]
+    assert p["allowed"] and p["needs_approval_from"] == "fraud_manager"
+    assert not me["permissions"]["approve_decisions"]["allowed"]
+    assert "fraud manager" in me["permissions"]["approve_decisions"]["reason"]
+
+
+def test_assistant_daily_limit(client, monkeypatch):
+    from ringwatch.service import api
+    monkeypatch.setitem(api.LIMITS, "visitor", 2)
+    monkeypatch.setattr(api.AppState, "llm", property(lambda self: FakeLLM()))
+    cid = client.get("/cases").json()[0]["case_id"]
+    h = {"X-Role": "investigator", "X-Forwarded-For": "203.0.113.9"}
+    codes = [client.post(f"/cases/{cid}/ask", json={"question": "What links these files?"}, headers=h).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
+
+
+def test_inbox_per_role(client):
+    for role in ("investigator", "underwriter", "fraud_manager", "aml_officer", "broker_channel_manager", "model_risk", "viewer"):
+        r = client.get("/inbox", headers={"X-Role": role})
+        assert r.status_code == 200 and r.json()["role"] == role
+    bcm = client.get("/inbox", headers={"X-Role": "broker_channel_manager"}).json()
+    assert bcm["items"] and "case_count" in bcm["items"][0]
+
+
+def test_live_intake_moves_through_stages(client):
+    from ringwatch.service import api, intake
+    s = api.get_state()
+    it = intake.Intake(s, seed=3)
+    for _ in range(12):
+        it.new_file()
+    for _ in range(4):
+        it.advance(12)
+    rows = client.get("/intake").json()
+    assert len(rows) >= 12 and all("kind" not in r for r in rows)
+    assert all(not any(k.startswith("_") for k in r["payload"]) for r in rows)
+    assert any(r["stage"] == "pre_closing" and len(r["history"]) == 4 for r in rows)
+    assert client.get("/intake-stats").json()["files_today"] >= 12
+    uw = client.get("/inbox", headers={"X-Role": "underwriter"}).json()
+    assert "files_needing_action" in uw["counts"]
+
+
+def test_demo_reset(client):
+    from ringwatch.service import api
+    s = api.get_state()
+    assert client.post("/admin/reset").status_code == 403
+    assert client.post("/admin/reset", headers={"X-Admin-Token": "test-admin"}).json()["status"] == "reset"
+    assert all(v["status"] == "new" for v in s.store.case_statuses().values())
+    assert s.store.list_decisions() == [] and s.store.intake_count() == 0

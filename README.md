@@ -113,6 +113,19 @@ The tool rebuilds the same book, adds the hidden groups in months 19-24 and scor
 
 Demo authentication uses `X-Role` and `X-User` headers; a real deployment takes both from single sign-on.
 
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/me` | The caller's role, landing page, permissions (with the reason when an action isn't allowed) and assistant questions left |
+| GET | `/inbox` | The work waiting for the caller's role |
+| GET | `/intake`, `/intake/{id}`, `/intake-stats` | Live files arriving every few minutes, with stage-by-stage scores |
+
+### Public demo protection
+
+- **Read-only by default.** Decisions, approvals and record corrections need the `X-Demo-Passcode` header (`DEMO_PASSCODE`).
+- **Assistant limits.** 15 questions per visitor per day, 300 in total (`ASK_LIMIT_PER_VISITOR`, `ASK_LIMIT_TOTAL`). Visitors are counted by a hash of their IP address; raw addresses are never stored.
+- **Nightly reset** at 3 a.m. Toronto time: decisions, corrections, live files and the audit log are cleared. Memory Gate history is kept.
+- **Live intake.** A new synthetic application arrives every `INTAKE_SECONDS` (180) and moves through the four underwriting stages. About 1 in 5 reuses a ring's links; the models never know which.
+
 ## Not in v1
 
 MeMo-style memory model and hybrid assistant (first enhancement, US$150 GPU cap); identity document forensics; real-time
